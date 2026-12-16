@@ -11,9 +11,13 @@ Usage:   python3 scripts/publish_csaf.py <FEED> advisory.json [more.json ...]
          FEED = IT | OT | VA | auto   (auto: ICSA-/ICSMA- ids -> OT)
          VA- ids always go to IT, whatever FEED says.
 
+The rules themselves live in csaf_rules.py and are the same ones the pull
+request check (check_advisories.py) applies before merge.
+
 Environment:
   CSAF_ROOT      repo folder holding the feeds  (default: csaf_files)
-  ALLOWED_TLP    space-separated TLP labels     (default: WHITE)
+  CSAF_POLICY    policy file                    (default: csaf-policy.json)
+  ALLOWED_TLP    space-separated TLP labels     (default: from the policy, WHITE)
   GPG_KEY_ID     key/fingerprint to sign with   (default: gpg's default key)
   CSAF_MANIFEST  if set, append one JSON line per input file describing what
                  happened (read by `ingest.py commit`)
@@ -24,58 +28,31 @@ Produces:
 An input that is byte-identical to the advisory already at that path is
 reported as "unchanged" and nothing is re-signed (so re-running the pipeline,
 or a file left behind in incoming/, is harmless). A different file with the
-same or an older current_release_date is refused: bump the revision.
+same or an older current_release_date, a version that isn't higher, a
+changed initial_release_date or rewritten revision history is refused, and
+so is an id already published under another feed, TLP or year. The new
+signature must verify against a public key committed in keys/.
 
 Needs Python 3.11+ and gpg. No other tools.
 """
-import datetime
-import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from csaf_rules import (FEEDS, KeyRing, RuleError, destination, document_errors,  # noqa: E402,F401
+                        file_name, load_policy, parse_time, revision_errors, route,
+                        same_id_elsewhere, sha512_line, strict_loads)
+
 CSAF_ROOT = os.environ.get("CSAF_ROOT", "csaf_files")
-ALLOWED_TLP = os.environ.get("ALLOWED_TLP", "WHITE")
 GPG_KEY_ID = os.environ.get("GPG_KEY_ID", "")
-FEEDS = ("IT", "OT", "VA")
 
 
 def die(msg):
     print(f"::error::{msg}", file=sys.stderr, flush=True)
     sys.exit(1)
-
-
-def require(doc, path, src, label):
-    """The value must exist and not be null/false."""
-    cur = doc
-    for key in path:
-        cur = cur.get(key) if isinstance(cur, dict) else None
-    if cur is None or cur is False:
-        die(f"{src}: missing {label}")
-    return cur if isinstance(cur, str) else json.dumps(cur, ensure_ascii=False)
-
-
-def parse_time(ts):
-    """ISO 8601 -> aware datetime (naive values are taken as UTC), or None."""
-    try:
-        t = datetime.datetime.fromisoformat(ts)
-    except (TypeError, ValueError):
-        return None
-    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
-
-
-def file_name(id_):
-    """CSAF 2.0 §5.1 file name: lowercase id, anything outside [+-a-z0-9] -> '_'."""
-    return re.sub(r"[^+a-z0-9-]", "_", id_.lower()) + ".json"
-
-
-def sha512_line(path):
-    """Same format as cisagov/CSAF .sha512 files: "<hash>  <name>", no newline."""
-    with open(path, "rb") as f:
-        return f"{hashlib.sha512(f.read()).hexdigest()}  {os.path.basename(path)}"
 
 
 def sign(dest):
@@ -103,52 +80,33 @@ def record(entry):
             f.write(json.dumps(entry) + "\n")
 
 
-def publish(src, feed_arg):
+def publish(src, feed_arg, policy, keys):
     print(f"::group::Publishing {src}", flush=True)
+    if keys.error:
+        die(keys.error)
     try:
         with open(src, "rb") as f:
             raw = f.read()
-        doc = json.loads(raw)
-    except (OSError, ValueError) as e:
-        die(f"{src}: can't read JSON ({e})")
-    if not isinstance(doc, dict):
-        die(f"{src}: not a CSAF document")
+        doc = strict_loads(raw)
+    except (OSError, RuleError) as e:
+        die(f"{src}: {e}")
 
-    id_ = require(doc, ("document", "tracking", "id"), src, "/document/tracking/id")
-    require(doc, ("document", "title"), src, "/document/title")
-    tlp = require(doc, ("document", "distribution", "tlp", "label"), src, "/document/distribution/tlp/label")
-    initial = require(doc, ("document", "tracking", "initial_release_date"), src, "initial_release_date")
-    current = require(doc, ("document", "tracking", "current_release_date"), src, "current_release_date")
-    status = doc["document"]["tracking"].get("status") or ""
-    if parse_time(initial) is None or parse_time(current) is None:
-        die(f"{src}: initial_release_date / current_release_date must be ISO 8601 date-times")
+    errors, id_ = document_errors(doc, policy)
+    if errors:
+        die(f"{src}: " + "; ".join(errors))
+    try:
+        feed = route(id_, feed_arg)
+    except RuleError as e:
+        die(f"{src}: {e}")
 
-    # Which feed (IT/OT/VA)?
-    feed = feed_arg
-    if id_.upper().startswith("VA-"):
-        feed = "IT"
-    elif feed == "AUTO":
-        if id_.upper().startswith(("ICSA-", "ICSMA-")):
-            feed = "OT"
-        else:
-            die(f"{src}: can't tell the feed from id '{id_}'; pass IT, OT or VA explicitly")
-    if feed not in FEEDS:
-        die(f"unknown feed '{feed}' (expected IT, OT or VA)")
-
-    # VA ids: VA-<digits>[-<digits>...], e.g. VA-26-302-01 -> IT/white/<year>/va-26-302-01.json
-    if id_.upper().startswith("VA-") and not re.fullmatch(r"VA-[0-9]+(-[0-9]+)*", id_.upper()):
-        die(f"{src}: VA id '{id_}' must be 'VA-' followed by numbers separated by '-' (e.g. VA-26-302-01)")
-
-    if tlp not in ALLOWED_TLP.split():
-        die(f"{src}: TLP '{tlp}' is not in ALLOWED_TLP ({ALLOWED_TLP}); refusing to publish")
-    if status == "draft":
-        die(f"{src}: tracking.status is 'draft'; refusing to publish")
-
-    fname = file_name(id_)
-    year = initial[:4]
-    dest = os.path.join(CSAF_ROOT, feed, tlp.lower(), year, fname)
+    dest = destination(CSAF_ROOT, doc, feed)
     files = [dest, dest + ".asc", dest + ".sha512"]
     entry = {"src": src, "id": id_, "feed": feed, "dest": dest, "files": files}
+
+    elsewhere = same_id_elsewhere(CSAF_ROOT, id_, dest)
+    if elsewhere:
+        die(f"{src}: {id_} is already published at {', '.join(elsewhere)}; it would go to {dest}. "
+            "The feed, TLP and initial_release_date must not change between revisions.")
 
     if os.path.isfile(dest):
         with open(dest, "rb") as f:
@@ -158,11 +116,10 @@ def publish(src, feed_arg):
             record({**entry, "status": "unchanged"})
             print("::endgroup::", flush=True)
             return
-        old = parse_time(json.loads(old_raw)["document"]["tracking"].get("current_release_date"))
-        if old is not None and parse_time(current) <= old:
-            die(f"{src}: {dest} already exists with current_release_date {old.isoformat()} "
-                f"(incoming: {current}). Bump the revision before re-publishing.")
-        print(f"Updating {dest} (-> {current})")
+        errors = revision_errors(doc, strict_loads(old_raw))
+        if errors:
+            die(f"{src}: replacing {dest}: " + "; ".join(errors))
+        print(f"Updating {dest} (-> {doc['document']['tracking']['current_release_date']})")
 
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     if os.path.realpath(src) != os.path.realpath(dest):
@@ -170,6 +127,9 @@ def publish(src, feed_arg):
     with open(dest + ".sha512", "w", encoding="utf-8") as f:
         f.write(sha512_line(dest))
     sign(dest)
+    problem = keys.verify(dest)
+    if problem:
+        die(f"{dest}: {problem}. Is the key in keys/ the one in CSAF_GPG_PRIVATE_KEY?")
     record({**entry, "status": "published"})
     print(f"Published {dest}")
     print("::endgroup::", flush=True)
@@ -181,8 +141,10 @@ def main(argv):
     if shutil.which("gpg") is None:
         die("gpg is required")
     feed_arg = argv[0].upper()
+    policy = load_policy()
+    keys = KeyRing(policy["keys_dir"])
     for src in argv[1:]:
-        publish(src, feed_arg)
+        publish(src, feed_arg, policy, keys)
 
 
 if __name__ == "__main__":

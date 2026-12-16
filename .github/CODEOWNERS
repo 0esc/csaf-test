@@ -1,0 +1,10 @@
+# Changes here decide what gets signed and published. With "Require review
+# from Code Owners" on in the develop branch ruleset, they need an approval
+# from a code owner.
+/waivers/          @0esc
+/keys/             @0esc
+/csaf-policy.json  @0esc
+/scripts/          @0esc
+/.github/          @0esc
+/package.json      @0esc
+/package-lock.json @0esc

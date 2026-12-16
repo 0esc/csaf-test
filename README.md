@@ -15,6 +15,7 @@ This guide covers:
 9. [Values to change when you copy this repo](#9-values-to-change-when-you-copy-this-repo)
 10. [Testing and troubleshooting](#10-testing-and-troubleshooting)
 11. [How it works](#11-how-it-works)
+12. [Checks before merge, and confirming findings](#12-checks-before-merge-and-confirming-findings)
 
 ---
 
@@ -22,7 +23,8 @@ This guide covers:
 
 Do these in order. Each one has its own section below.
 
-- [ ] Generate a PGP signing key and publish the public key (Section 2)
+- [ ] Generate a PGP signing key, publish the public key and commit it to `keys/` (Section 2)
+- [ ] Fill in `allowed_publisher_namespaces` in `csaf-policy.json` (Section 12)
 - [ ] Create and install the GitHub App (Section 3)
 - [ ] Create the `csaf-publishing` environment and add its secrets (Section 4)
 - [ ] Add the repository secrets and variables (Section 4)
@@ -88,7 +90,9 @@ shred -u csaf-signing-private.asc   # or rm -P on macOS
 gpg --armor --export <FINGERPRINT> > csaf-signing-public.asc
 ```
 
-Publish it where consumers will look for it:
+**Commit it to `keys/`** (e.g. `keys/csaf-signing-public.asc`). Every signature is checked against the keys there before merge, before each feed rebuild, and right after signing. Until a key is there, those checks fail and say so. Only the public key goes in the repo.
+
+Also publish it where consumers will look for it:
 
 - In your `provider-metadata.json`, under `public_openpgp_keys`, with its URL and fingerprint.
 - Optionally on `keys.openpgp.org` and on your website.
@@ -222,11 +226,12 @@ After changing `CSAF_PUBLIC_BASE_URL`, run **Actions → Rebuild CSAF feeds → 
 - **Require status checks to pass**: add `check-pr`.
   - The check only shows up in the picker after it has run once. Open any test PR touching `incoming/` or `csaf_files/` first.
 - **Bypass list**: add your GitHub App (Section 3). The feed rebuild pushes directly to `develop` and needs this.
+- **Require review from Code Owners** (`.github/CODEOWNERS` covers `waivers/`, `keys/`, `csaf-policy.json`, `scripts/` and `.github/`), so confirmations of findings and changes to the rules need a maintainer's approval.
 - Block force pushes and deletions.
 
-`check-pr` validates the advisories a PR adds or changes, checks every advisory's location and `.sha512`, and fails if the PR edits a generated feed file.
+`check-pr` runs every check in Section 12 on the advisories a PR adds or changes, checks the whole tree (placement, `.sha512`, signatures, TLP, duplicate ids), and fails if the PR edits a generated feed file.
 
-> `check-pr` only runs on PRs that touch `scripts/`, `incoming/`, `csaf_files/`, `package*.json` or `.github/workflows/`. If you make it a required check, PRs touching only other files (e.g. a README) will sit at "Expected — waiting". Either merge those as an admin, or use a ruleset that limits the required check to those paths.
+> `check-pr` only runs on PRs that touch `scripts/`, `incoming/`, `csaf_files/`, `waivers/`, `keys/`, `csaf-policy.json`, `package*.json` or `.github/`. If you make it a required check, PRs touching only other files (e.g. a README) will sit at "Expected — waiting". Either merge those as an admin, or use a ruleset that limits the required check to those paths.
 
 ---
 
@@ -301,16 +306,17 @@ These are the things that change for every advisory. The pipeline reads them fro
 | `document.tracking.initial_release_date` | ISO 8601 date-time | Its **year** picks the folder (`.../white/2026/`). Keep it the same across revisions. |
 | `document.tracking.current_release_date` | ISO 8601 date-time | **Must be later than the published copy for a revision**, or it's refused. Goes into `changes.csv`. |
 | `document.tracking.status` | `final` or `interim` | `draft` is refused. |
-| `document.tracking.version` + `revision_history[]` | Bump the version and add an entry for every revision | Each `revision_history` entry becomes a `CHANGELOG.md` row. |
-| `document.distribution.tlp.label` | `WHITE` | Anything else is refused (`ALLOWED_TLP` defaults to `WHITE`). |
+| `document.tracking.version` + `revision_history[]` | Bump the version and add an entry for every revision | A revision must have a higher version and keep every earlier entry. Each entry becomes a `CHANGELOG.md` row. |
+| `document.publisher.namespace` | Your publisher's namespace | Must be in `allowed_publisher_namespaces` (`csaf-policy.json`), or be confirmed. |
+| `document.distribution.tlp.label` | `WHITE` | Anything else is refused (`allowed_tlp` in `csaf-policy.json`). |
 | `document.title` | Advisory title | Shown in ROLIE feed and changelog. |
 | CWE names in `vulnerabilities[].cwe.name` | The **current** CWE catalogue name | Old names (e.g. CWE-78's old "('OS Command Injection')" wording) fail mandatory test 6.1.11. |
 
 ### 8.3 What happens next
 
-1. `prepare` downloads and validates (no secrets loaded). A broken advisory stops here.
+1. `prepare` downloads and runs every check in Section 12 (no secrets loaded). An error stops here. Findings are only warnings at this point.
 2. `publish` (in `csaf-publishing`, after reviewer approval if you set one) signs, hashes, places it, and opens PR `csaf/<file name>`.
-3. `check-pr` runs on the PR. Review and merge.
+3. `check-pr` runs every check again on the PR. Fix or confirm any findings (Section 12), review and merge.
 4. `Rebuild CSAF feeds` runs and pushes updated `index.txt`, `changes.csv`, ROLIE feed and `CHANGELOG.md`.
 
 **Revisions:** send the updated JSON the same way with a later `current_release_date`. If the PR is still open, the same PR updates. Sending an identical file again is a no-op.
@@ -324,12 +330,14 @@ Hard-coded values to edit if you fork this or deploy it elsewhere:
 | Where | Value | Change it if… |
 |---|---|---|
 | `.github/workflows/csaf-ingest.yml`, `csaf-feeds.yml` → `env.BASE_BRANCH` | `develop` | Your publishing branch has a different name. Also update the `branches: [develop]` triggers in all three workflows. |
-| `scripts/publish_csaf.py` → `ALLOWED_TLP` | `WHITE` | You publish other TLPs. Add `ALLOWED_TLP: "WHITE"` (space-separated) to the publish step's `env:`. |
-| `scripts/publish_csaf.py` → feed rules | `ICSA-`/`ICSMA-` → OT, `VA-` → IT | Your id prefixes differ. |
+| `csaf-policy.json` | `allowed_tlp`, `allowed_publisher_namespaces`, `max_future_minutes` | Always check, per deployment. |
+| `keys/` | your public signing key | Always, per deployment. |
+| `.github/CODEOWNERS` | `@0esc` | The maintainers are someone else. |
+| `scripts/csaf_rules.py` → `route()` | `ICSA-`/`ICSMA-` → OT, `VA-` → IT | Your id prefixes differ. |
 | `scripts/ingest.py` → `BOT_NAME`, `BOT_EMAIL` | `github-actions[bot]` | You want commits attributed to your App (Section 3.4). |
 | `CSAF_ROOT` env | `csaf_files` | You want a different top folder. |
 | Feed file name in `build_feeds.py` | `cisa-csaf-<feed>-feed-tlp-<tlp>.json` | You don't want "cisa" in the ROLIE file name. |
-| Webhook URL (Section 7.2), `CSAF-AUTOMATION.md` | `<owner>/<repo>` | The repo owner/name changed. |
+| Webhook URL (Section 7.2) | `<owner>/<repo>` | The repo owner/name changed. |
 | Repository variables (Section 4.3) | `COORDINATOR_HOST`, `CSAF_PUBLIC_BASE_URL` | Always, per deployment. |
 
 ---
@@ -338,11 +346,12 @@ Hard-coded values to edit if you fork this or deploy it elsewhere:
 
 ### 10.1 Locally
 
-Needs Python 3.11+, Node 20+, gpg, git (and openssl for the fetch tests).
+Needs Python 3.11+, Node 20+, gpg, git (and openssl for the fetch tests; hunspell for the spell check).
 
 ```bash
 npm ci                                                   # installs the pinned validator
 node scripts/validate_csaf.mjs path/to/advisory.json     # schema + mandatory tests, offline
+python3 scripts/check_advisories.py incoming/IT/x.json   # every pre-merge check (Section 12)
 python3 scripts/test_publish.py                          # end-to-end tests with a throwaway key
 RAW_BASE=https://example.invalid/csaf_files python3 scripts/build_feeds.py
 ```
@@ -368,9 +377,13 @@ RAW_BASE=https://example.invalid/csaf_files python3 scripts/build_feeds.py
 | Feed rebuild: push rejected / protected branch | App isn't on `develop`'s bypass list. |
 | Publish job waits forever | Environment has required reviewers; someone needs to approve under the run. |
 | `.sha512 does not match` in `check-pr` | Someone edited an advisory JSON by hand. Re-submit through the pipeline instead. |
+| `no public signing key in keys/` | Commit your public key (Section 2.4). |
+| `signature (.asc) does not verify` | The `.asc` wasn't made by a key in `keys/`, or the file changed after signing. Re-submit through the pipeline; if you rotated keys, add the new public key. |
+| `... (fix it, or confirm it in waivers/...)` | A finding. Fix the advisory, or have a maintainer confirm it (Section 12). |
+| `confirms a different version of this advisory` | The advisory changed since it was confirmed. Confirm its findings again. |
 | PR edits `index.txt` / `changes.csv` and fails | Those are generated. Drop them from the PR. |
 
-See [CSAF-AUTOMATION.md](CSAF-AUTOMATION.md) for how concurrency, re-runs and hosting work under the hood.
+See [Section 11](#11-how-it-works) for how concurrency, re-runs and revisions work under the hood.
 
 
 ---
@@ -417,3 +430,39 @@ Only files directly in `incoming/` or `incoming/IT|OT|VA/` are processed, and on
 
 - **Turn off:** set `CSAF_WRITE_CHANGELOG=false`. The next rebuild removes the files.
 - **Remove completely:** also delete `render_changelog` and its call in `scripts/build_feeds.py`, and the `WRITE_CHANGELOG` line in `.github/workflows/csaf-feeds.yml`.
+
+---
+
+## 12. Checks before merge, and confirming findings
+
+Every check runs in `check-pr` **before** a PR can be merged (`scripts/check_advisories.py` for each advisory the PR adds or changes, then `build_feeds.py --check` for the whole tree). The ingest workflow runs the same checks before it signs anything.
+
+### 12.1 Errors: must be fixed, can never be confirmed away
+
+| Check | Where |
+|---|---|
+| UTF-8, at most 50 MiB, a JSON object, **no duplicate keys** | `csaf_rules.strict_loads` |
+| Strict CSAF 2.0 JSON schema (incl. CVSS v2/v3 schemas) | validator |
+| Every mandatory test, §6.1.1–6.1.33 | validator |
+| Required fields; TLP in `allowed_tlp`; not `draft`; VA id format; feed can be determined | `csaf_rules.document_errors` |
+| No date (initial, current, revision history) more than `max_future_minutes` in the future | `csaf_rules.document_errors` |
+| Version is an integer or semantic version | `csaf_rules.document_errors` |
+| `incoming/` file is directly in `incoming/` or `incoming/<IT\|OT\|VA>/`; `csaf_files/` file is at the path its id, TLP and initial date give, in the right feed (VA → IT) | `check_advisories.location` |
+| Against the published copy: later `current_release_date`, higher `version`, same `id` and `initial_release_date`, earlier `revision_history` entries kept | `csaf_rules.revision_errors` |
+| The id isn't already published under another feed, TLP or year | `csaf_rules.same_id_elsewhere`, `build_feeds` |
+| Whole tree: placement, TLP folder allowed, not draft, `.sha512` matches, **`.asc` verifies against a key in `keys/`** | `build_feeds.py --check` |
+| PR doesn't edit generated feed files | `ingest.py check-pr` |
+
+### 12.2 Findings: fix, or confirm
+
+These fail `check-pr` until each one is fixed in the advisory or confirmed by a maintainer:
+
+- every **optional test**, §6.2.1–6.2.20 (sorting, canonical URL, missing scores, product identification helpers, release dates vs revision history...)
+- every **informative test**, §6.3.1–6.3.11, including **URL checks** (6.3.6/6.3.7 make HTTP requests) and the **spell check** (6.3.8, hunspell; add dictionaries for other languages in `test.yml`)
+- the publisher namespace isn't in `allowed_publisher_namespaces` (or the list is empty)
+- a test that couldn't run (e.g. hunspell missing) is itself a finding, so nothing is skipped silently
+
+To confirm one, commit `waivers/<advisory file name>.json` to the PR branch with a reason for each finding. The failing run prints the file ready to paste. See [`waivers/README.md`](waivers/README.md). The confirmation is tied to the advisory's sha512, so any change to the advisory needs a new confirmation. With "Require review from Code Owners" on, a maintainer has to approve the waiver file.
+
+> Coordinator files often don't sort their JSON keys (optional test 6.2.13). One entry with `"path": "*"` confirms all of those findings at once.
+

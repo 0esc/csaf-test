@@ -10,8 +10,9 @@ Usage:  python3 scripts/ingest.py <command>
             at most 50 MiB; must be JSON.
   collect   List the files waiting in incoming/ and write count=<n> to
             $GITHUB_OUTPUT.
-  validate  Run scripts/validate_csaf.mjs on everything in incoming/
-            (schema + mandatory tests). Nothing waiting = success.
+  validate  Run check_advisories.py --soft on everything in incoming/: all
+            hard checks fail the run, findings are warnings (the PR check
+            enforces them). Nothing waiting = success.
   publish   Run publish_csaf.py on incoming/*.json (feed auto-detected)
             and incoming/<IT|OT|VA>/*.json; records what it did in
             $CSAF_MANIFEST (default .csaf-manifest.jsonl).
@@ -31,10 +32,12 @@ Usage:  python3 scripts/ingest.py <command>
             build_feeds.py and push the result to BASE_BRANCH, rebuilding
             and retrying if BASE_BRANCH moved meanwhile. Env: RAW_BASE,
             WRITE_CHANGELOG, BASE_BRANCH.
-  check-pr  Pull request check. Validates every advisory JSON the PR adds or
-            changes (incoming/ and csaf_files/), runs build_feeds.py --check
-            on the whole tree, and fails if the PR edits a generated feed
-            file. Env: BASE_REF (e.g. origin/develop).
+  check-pr  Pull request check. Runs check_advisories.py (every hard check,
+            plus findings that must be fixed or confirmed in waivers/) on
+            every advisory JSON the PR adds or changes (incoming/ and
+            csaf_files/), runs build_feeds.py --check on the whole tree
+            (placement, hashes, signatures, TLP, duplicate ids), and fails
+            if the PR edits a generated feed file. Env: BASE_REF.
 
 Run from the repo root. Needs Python 3.11+, plus git/gh/gpg/node for the
 steps that use them.
@@ -195,11 +198,14 @@ def cmd_collect():
 
 
 def cmd_validate():
+    """Every pre-merge check (check_advisories.py). Hard errors stop the run;
+    findings are only warnings here, because the PR check enforces them (fix
+    or confirm) before the advisory can be merged."""
     files = incoming_files()
     if not files:
         print("Nothing in incoming/")
         return
-    run(["node", os.path.join(SCRIPTS, "validate_csaf.mjs"), *files])
+    run([sys.executable, os.path.join(SCRIPTS, "check_advisories.py"), "--soft", *files])
 
 
 def manifest_path():
@@ -428,7 +434,8 @@ def cmd_check_pr():
                   and not build_feeds.is_generated(p)
                   and (p.startswith("incoming/") or p.startswith(build_feeds.CSAF_ROOT + "/"))]
     if advisories:
-        ok = run_ok(["node", os.path.join(SCRIPTS, "validate_csaf.mjs"), *advisories]) and ok
+        ok = run_ok([sys.executable, os.path.join(SCRIPTS, "check_advisories.py"),
+                     "--base", base_ref, *advisories]) and ok
     else:
         print("No advisory JSON changed.")
     ok = build(check_only=True) and ok
