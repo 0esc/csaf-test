@@ -1,0 +1,24 @@
+{
+  "advisory": "VA-26-350-90",
+  "sha512": "3cb9bec2836851e0d69592b74898d6e04b0af387f50cc8843f30771925b59763b65e8b5344087e214a825292ac39368f206938f8aeb4c0a2a1ba0d8b469a7408",
+  "confirmed": [
+    {
+      "test": "informativeTest_6_3_3",
+      "path": "/vulnerabilities/0",
+      "message": "missing CVE",
+      "reason": "Synthetic test advisory for the live pipeline test; no CVE exists for it."
+    },
+    {
+      "test": "informativeTest_6_3_7",
+      "path": "/document/references/0",
+      "message": "use of self referencing urls failing to resolve",
+      "reason": "The self URL is where the advisory will be published; it only resolves after the bot PR is merged."
+    },
+    {
+      "test": "informativeTest_6_3_8",
+      "path": "/document/publisher/name",
+      "message": "there are spelling mistakes in: 0esc, CSAF",
+      "reason": "Spelled correctly: '0esc' is the publisher's name and 'CSAF' is the standard's acronym."
+    }
+  ]
+}
