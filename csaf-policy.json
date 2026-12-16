@@ -1,6 +1,21 @@
 {
-  "allowed_tlp": ["WHITE"],
-  "allowed_publisher_namespaces": [],
+  "allowed_tlp": [
+    "WHITE"
+  ],
+  "allowed_publisher_namespaces": [
+    "https://github.com/0esc"
+  ],
   "max_future_minutes": 10,
-  "keys_dir": "keys"
+  "keys_dir": "keys",
+  "key_expiry_warn_days": 90,
+  "provider_metadata": {
+    "role": "csaf_trusted_provider",
+    "list_on_CSAF_aggregators": false,
+    "mirror_on_CSAF_aggregators": false,
+    "publisher": {
+      "category": "other",
+      "name": "0esc CSAF Publisher",
+      "namespace": "https://github.com/0esc"
+    }
+  }
 }

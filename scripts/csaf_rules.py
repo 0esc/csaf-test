@@ -28,6 +28,8 @@ DEFAULT_POLICY = {
     "allowed_publisher_namespaces": [],
     "max_future_minutes": 10,
     "keys_dir": "keys",
+    "key_expiry_warn_days": 90,
+    "provider_metadata": None,
 }
 
 
@@ -248,6 +250,7 @@ class KeyRing:
     def __init__(self, keys_dir):
         self.keys = sorted(glob.glob(os.path.join(keys_dir, "*.asc")))
         self.error = None
+        self.info = []
         self._tmp = tempfile.TemporaryDirectory()
         self.ring = os.path.join(self._tmp.name, "keys.gpg")
         if not self.keys:
@@ -262,6 +265,35 @@ class KeyRing:
             return
         with open(self.ring, "wb") as f:
             f.write(p.stdout)
+        # Primary key of each file: fingerprint and expiry (None = never expires).
+        for k in self.keys:
+            q = subprocess.run(["gpg", "--batch", "--homedir", self._tmp.name, "--with-colons", "--show-keys", k],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            pub = None
+            for line in q.stdout.splitlines():
+                f = line.split(":")
+                if f[0] == "pub":
+                    pub = {"file": k, "expires": int(f[6]) if f[6] else None, "fingerprint": None}
+                    self.info.append(pub)
+                elif f[0] == "fpr" and pub and pub["fingerprint"] is None:
+                    pub["fingerprint"] = f[9]
+
+    def expiry_problems(self, warn_days, now=None):
+        """[(days_left, message)] for committed keys that expire within warn_days (or already have)."""
+        now = (now or datetime.datetime.now(datetime.timezone.utc)).timestamp()
+        out = []
+        for k in self.info:
+            if k["expires"] is None:
+                continue
+            days = int((k["expires"] - now) // 86400)
+            when = datetime.datetime.fromtimestamp(k["expires"], datetime.timezone.utc).date()
+            if days < 0:
+                out.append((days, f"signing key {k['fingerprint']} ({k['file']}) EXPIRED on {when}; "
+                                  "extend it, then update the secret and keys/"))
+            elif days <= warn_days:
+                out.append((days, f"signing key {k['fingerprint']} ({k['file']}) expires on {when} "
+                                  f"({days} days); extend it, then update the secret and keys/"))
+        return out
 
     def verify(self, path):
         """None if path.asc is a good signature on path by a committed key, else the reason."""

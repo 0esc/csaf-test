@@ -102,7 +102,12 @@ def add_policy_and_key(root):
     with open(os.path.join(root, "keys", "test.asc"), "w") as f:
         f.write(sh("gpg", "--armor", "--export"))
     save({"allowed_tlp": ["WHITE"], "allowed_publisher_namespaces": ["https://example.invalid"],
-          "max_future_minutes": 10, "keys_dir": "keys"}, os.path.join(root, "csaf-policy.json"))
+          "max_future_minutes": 10, "keys_dir": "keys", "key_expiry_warn_days": 90,
+          "provider_metadata": {"role": "csaf_trusted_provider", "list_on_CSAF_aggregators": False,
+                                "mirror_on_CSAF_aggregators": False,
+                                "publisher": {"category": "other", "name": "Test Publisher",
+                                              "namespace": "https://example.invalid"}}},
+         os.path.join(root, "csaf-policy.json"))
 
 
 def waiver_for(advisory_path, entries):
@@ -404,6 +409,52 @@ def test_scripts(work, F, raw_base):
     check("... removes CHANGELOG.md", not os.path.exists(f"{d}/CHANGELOG.md"))
     expect_ok("build_feeds --check passes on a good tree", feeds("--check"), {"RAW_BASE": ""})
 
+    print("provider-metadata.json")
+    md_path = ".well-known/csaf/provider-metadata.json"
+    md = load(md_path)
+    repo_base = raw_base.rsplit("/csaf_files", 1)[0]
+    rolie = sorted(f"{raw_base}/{p.split('csaf_files/', 1)[1]}"
+                   for p in glob.glob("csaf_files/*/*/cisa-csaf-*-feed-tlp-*.json"))
+    fpr = sh("gpg", "--with-colons", "--fingerprint").split("fpr:::::::::")[1].split(":")[0]
+    check("is written with the CSAF 2.0 required fields",
+          {"canonical_url", "last_updated", "list_on_CSAF_aggregators", "metadata_version",
+           "mirror_on_CSAF_aggregators", "publisher", "role"} <= set(md) and md["metadata_version"] == "2.0"
+          and md["canonical_url"] == f"{repo_base}/{md_path}", json.dumps(md, indent=1))
+    check("... lists every ROLIE feed with its TLP",
+          sorted(f["url"] for f in md["distributions"][0]["rolie"]["feeds"]) == rolie
+          and all(f["tlp_label"] == "WHITE" for f in md["distributions"][0]["rolie"]["feeds"]),
+          json.dumps(md.get("distributions"), indent=1))
+    check("... lists the public key in keys/ by fingerprint and URL",
+          md["public_openpgp_keys"] == [{"fingerprint": fpr, "url": f"{repo_base}/keys/test.asc"}],
+          json.dumps(md["public_openpgp_keys"]))
+    check("... takes the publisher from csaf-policy.json",
+          md["publisher"]["namespace"] == "https://example.invalid" and md["role"] == "csaf_trusted_provider")
+    before = read(md_path)
+    out = expect_ok("rebuild with nothing new", feeds(), {"RAW_BASE": raw_base})
+    check("... leaves provider-metadata.json unchanged", read(md_path) == before, out)
+    good_policy = read("csaf-policy.json")
+    pol = load("csaf-policy.json")
+    pol["provider_metadata"]["publisher"]["category"] = "company"
+    save(pol, "csaf-policy.json")
+    expect_fail("an invalid publisher category in csaf-policy.json fails --check", feeds("--check"))
+    with open("csaf-policy.json", "w") as f:
+        f.write(good_policy)
+
+    print("Signing key expiry")
+    exp_home = os.path.join(work, "gnupg-expiring")
+    os.mkdir(exp_home, 0o700)
+    subprocess.run(["gpg", "--homedir", exp_home, "--batch", "--quiet", "--passphrase", "", "--quick-gen-key",
+                    "Expiring <x@example.invalid>", "ed25519", "sign", "10d"], stderr=subprocess.DEVNULL, check=True)
+    with open("keys/expiring.asc", "w") as f:
+        f.write(subprocess.run(["gpg", "--homedir", exp_home, "--armor", "--export"],
+                               stdout=subprocess.PIPE, text=True, check=True).stdout)
+    out = expect_ok("a key expiring within key_expiry_warn_days is only a warning", feeds("--check"))
+    check("... that says when", "::warning::" in out and "expires on" in out, out)
+    out = expect_fail("... and fails the weekly run (FAIL_KEY_DAYS=30)", feeds("--check"), {"FAIL_KEY_DAYS": "30"})
+    check("... saying to extend it", "extend it" in out, out)
+    os.remove("keys/expiring.asc")
+    expect_ok("without it, FAIL_KEY_DAYS passes", feeds("--check"), {"FAIL_KEY_DAYS": "30"})
+
     ot_adv = "csaf_files/OT/white/2000/icsa-00-000-01.json"
     good_asc = read(ot_adv + ".asc")
     shutil.copy("csaf_files/OT/white/2000/icsa-00-000-02.json.asc", ot_adv + ".asc")
@@ -587,6 +638,13 @@ def test_ingest(work, F, raw_base):
     rc, out = step("check-pr", BASE_REF="origin/develop")
     check("a PR that edits a generated feed file fails", rc != 0 and "generated after merge" in out, out)
     git("reset", "-q", "--hard", "HEAD~1", cwd=ci)
+    os.makedirs(".well-known/csaf", exist_ok=True)
+    save({"hand": "edited"}, ".well-known/csaf/provider-metadata.json")
+    git("add", "-A", ".well-known", cwd=ci)
+    git("commit", "-q", "-m", "hand-edit provider metadata", cwd=ci)
+    rc, out = step("check-pr", BASE_REF="origin/develop")
+    check("a PR that edits provider-metadata.json fails", rc != 0 and "generated after merge" in out, out)
+    git("reset", "-q", "--hard", "HEAD~1", cwd=ci)
     with open("csaf_files/IT/white/index.txt", "w") as f:
         f.write("2000/va-00-000-01.json\n")
     git("add", "-A", "csaf_files", cwd=ci)
@@ -744,7 +802,8 @@ def main():
                         "CSAF test <test@example.invalid>", "rsa2048", "sign", "never"],
                        stderr=subprocess.DEVNULL, check=True)
         for k in ("CSAF_ROOT", "RAW_BASE", "CSAF_MANIFEST", "WRITE_CHANGELOG", "PUBLISH_MODE", "GITHUB_OUTPUT",
-                  "CSAF_POLICY", "ALLOWED_TLP", "CSAF_KEYS_DIR", "CSAF_WAIVERS", "GITHUB_STEP_SUMMARY"):
+                  "CSAF_POLICY", "ALLOWED_TLP", "CSAF_KEYS_DIR", "CSAF_WAIVERS", "GITHUB_STEP_SUMMARY",
+                  "CSAF_METADATA", "METADATA_BASE", "FAIL_KEY_DAYS"):
             os.environ.pop(k, None)
         # Offline and deterministic: skip the URL-resolution tests, and the
         # spell check when hunspell isn't installed on this machine.
