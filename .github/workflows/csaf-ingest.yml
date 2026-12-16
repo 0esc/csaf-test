@@ -83,7 +83,16 @@ jobs:
 
       - name: Install hunspell (spell check)
         if: steps.files.outputs.count != '0'
-        run: sudo apt-get update -q && sudo apt-get install -y -q hunspell hunspell-en-us
+        # Install from the image's package lists first; refresh them only if
+        # that fails, and don't let an unrelated third-party apt source that's
+        # down (e.g. packages.microsoft.com returning 403) fail the step.
+        run: |
+          pkgs="hunspell hunspell-en-us"
+          sudo apt-get install -y -q $pkgs || {
+            sudo apt-get update -q || echo "::warning::apt-get update reported errors; trying the install anyway"
+            sudo apt-get install -y -q $pkgs
+          }
+          hunspell -v
 
       # Every pre-merge check (scripts/check_advisories.py). Errors stop here;
       # findings (optional/informative tests) are warnings at this point and
