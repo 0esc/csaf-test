@@ -16,8 +16,11 @@ For each csaf_files/<FEED>/<tlp>/ that holds advisories, writes:
 A folder with no advisories left gets those files removed.
 
 Every advisory is checked first: file name and year folder match its id and
-initial_release_date, TLP matches its folder, the .sha512 matches and the .asc
-exists. Any problem stops the run before anything is written.
+initial_release_date, TLP matches its folder and is allowed by
+csaf-policy.json, status is not draft, VA ids sit in IT, no id is published
+twice, the .sha512 matches, and the .asc is a good signature by one of the
+public keys committed in keys/. Any problem stops the run before anything is
+written.
 
 Usage:   python3 scripts/build_feeds.py           check, then write
          python3 scripts/build_feeds.py --check   check only (no RAW_BASE needed)
@@ -37,7 +40,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from publish_csaf import FEEDS, file_name, parse_time, sha512_line  # noqa: E402
+from csaf_rules import FEEDS, KeyRing, file_name, load_policy, parse_time, sha512_line  # noqa: E402
 
 CSAF_ROOT = os.environ.get("CSAF_ROOT", "csaf_files")
 EPOCH = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
@@ -60,7 +63,7 @@ def ts(value):
     return parse_time(value) or EPOCH
 
 
-def load_advisories(tlp_dir, feed, tlp, errors):
+def load_advisories(tlp_dir, feed, tlp, errors, keys):
     advisories = []
     for path in sorted(glob.glob(os.path.join(tlp_dir, "*", "*.json"))):
         rel = os.path.relpath(path, tlp_dir).replace(os.sep, "/")
@@ -80,8 +83,13 @@ def load_advisories(tlp_dir, feed, tlp, errors):
                           f"(id {id_}, initial_release_date {initial})")
         if label.lower() != tlp:
             errors.append(f"{path}: TLP {label} does not match folder '{tlp}'")
-        if not os.path.isfile(path + ".asc"):
-            errors.append(f"{path}: missing .asc signature")
+        if tr.get("status") == "draft":
+            errors.append(f"{path}: tracking.status is 'draft'")
+        if id_.upper().startswith("VA-") and feed != "IT":
+            errors.append(f"{path}: VA advisories belong in the IT feed")
+        problem = keys.verify(path)
+        if problem:
+            errors.append(f"{path}: {problem}")
         try:
             with open(path + ".sha512", encoding="utf-8") as f:
                 if f.read().strip() != sha512_line(path):
@@ -176,12 +184,26 @@ def main(argv):
         sys.exit(1)
     write_changelog = os.environ.get("WRITE_CHANGELOG", "true") != "false"
 
+    policy = load_policy()
+    allowed = {t.lower() for t in policy["allowed_tlp"]}
+    keys = KeyRing(policy["keys_dir"])
     errors, plans = [], []
     for feed in FEEDS:
         for tlp_dir in sorted(glob.glob(os.path.join(CSAF_ROOT, feed, "*/"))):
             tlp_dir = tlp_dir.rstrip("/" + os.sep)
             tlp = os.path.basename(tlp_dir)
-            plans.append((feed, tlp, tlp_dir, load_advisories(tlp_dir, feed, tlp, errors)))
+            advs = load_advisories(tlp_dir, feed, tlp, errors, keys)
+            if advs and tlp not in allowed:
+                errors.append(f"{tlp_dir}: TLP folder '{tlp}' is not allowed by csaf-policy.json "
+                              f"({' '.join(sorted(allowed))})")
+            plans.append((feed, tlp, tlp_dir, advs))
+    seen = {}
+    for feed, tlp, tlp_dir, advs in plans:
+        for a in advs:
+            where = f"{tlp_dir}/{a['rel']}"
+            if a["id"] in seen:
+                errors.append(f"{a['id']} is published twice: {seen[a['id']]} and {where}")
+            seen.setdefault(a["id"], where)
     for e in errors:
         print(f"::error::{e}", file=sys.stderr)
     if errors:

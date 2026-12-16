@@ -74,7 +74,7 @@ def load(path):
 def save(doc, path):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=2, ensure_ascii=False)
+        json.dump(doc, f, indent=2, ensure_ascii=False, sort_keys=True)   # optional test 6.2.13: sorted keys
         f.write("\n")
 
 
@@ -95,9 +95,27 @@ def git(*args, cwd=None):
     return sh("git", *args, cwd=cwd)
 
 
+def add_policy_and_key(root):
+    """csaf-policy.json (publisher allow-list = the fixtures' namespace) and
+    the throwaway key's PUBLIC half in keys/, as a real repo would have."""
+    os.makedirs(os.path.join(root, "keys"), exist_ok=True)
+    with open(os.path.join(root, "keys", "test.asc"), "w") as f:
+        f.write(sh("gpg", "--armor", "--export"))
+    save({"allowed_tlp": ["WHITE"], "allowed_publisher_namespaces": ["https://example.invalid"],
+          "max_future_minutes": 10, "keys_dir": "keys"}, os.path.join(root, "csaf-policy.json"))
+
+
+def waiver_for(advisory_path, entries):
+    with open(advisory_path, "rb") as f:
+        raw = f.read()
+    return {"advisory": json.loads(raw)["document"]["tracking"]["id"],
+            "sha512": hashlib.sha512(raw).hexdigest(), "confirmed": entries}
+
+
 # ---- synthetic fixtures ------------------------------------------------------
 def advisory(id_, ts="2026-01-02T00:00:00.000Z", title="Synthetic test advisory"):
-    """A minimal CSAF 2.0 security advisory that passes every mandatory test."""
+    """A small CSAF 2.0 security advisory that passes every mandatory, optional
+    and (offline) informative test, so any finding a test sees is deliberate."""
     return {
         "document": {
             "category": "csaf_security_advisory",
@@ -108,7 +126,8 @@ def advisory(id_, ts="2026-01-02T00:00:00.000Z", title="Synthetic test advisory"
                        "text": "Synthetic test advisory. Not a real vulnerability."}],
             "publisher": {"category": "coordinator", "name": "Example Test Publisher",
                           "namespace": "https://example.invalid"},
-            "references": [{"category": "self", "summary": "Self", "url": "https://example.invalid/t.json"}],
+            "references": [{"category": "self", "summary": "Self",
+                            "url": f"https://example.invalid/{id_.lower()}.json"}],
             "title": title,
             "tracking": {
                 "current_release_date": ts, "id": id_, "initial_release_date": ts,
@@ -119,10 +138,16 @@ def advisory(id_, ts="2026-01-02T00:00:00.000Z", title="Synthetic test advisory"
         "product_tree": {"branches": [{"category": "vendor", "name": "Example Vendor", "branches": [
             {"category": "product_name", "name": "Example Product", "branches": [
                 {"category": "product_version", "name": "1.0",
-                 "product": {"name": "Example Vendor Example Product 1.0", "product_id": "CSAFPID-0001"}}]}]}]},
+                 "product": {"name": "Example Vendor Example Product 1.0", "product_id": "CSAFPID-0001",
+                             "product_identification_helper": {
+                                 "cpe": "cpe:2.3:a:example:example_product:1.0:*:*:*:*:*:*:*"}}}]}]}]},
         "vulnerabilities": [{
             "title": "Synthetic weakness",
+            "cve": "CVE-2000-0001",
             "cwe": {"id": "CWE-20", "name": "Improper Input Validation"},
+            "scores": [{"products": ["CSAFPID-0001"], "cvss_v3": {
+                "version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 9.8, "baseSeverity": "CRITICAL"}}],
             "notes": [{"category": "summary", "title": "Description", "text": "Synthetic."}],
             "product_status": {"known_affected": ["CSAFPID-0001"]},
             "remediations": [{"category": "no_fix_planned", "details": "Synthetic test data.",
@@ -229,8 +254,10 @@ def test_scripts(work, F, raw_base):
     shutil.copytree(os.path.join(REPO, "scripts"), os.path.join(repo, "scripts"),
                     ignore=shutil.ignore_patterns("__pycache__"))
     os.symlink(os.path.join(REPO, "node_modules"), os.path.join(repo, "node_modules"))
+    add_policy_and_key(repo)
     os.chdir(repo)
     validate = lambda *files: ["node", "scripts/validate_csaf.mjs", *files]
+    checks = lambda *a: [sys.executable, "scripts/check_advisories.py", *a]
     publish = lambda feed, *files: [sys.executable, "scripts/publish_csaf.py", feed, *files]
     feeds = lambda *a: [sys.executable, "scripts/build_feeds.py", *a]
 
@@ -279,6 +306,72 @@ def test_scripts(work, F, raw_base):
           and not os.path.exists("routing/VA"))
     expect_ok("ICSA id auto-routes to OT", publish("auto", F("icsa.json")))
     expect_ok("second ICSA (later date) publishes", publish("auto", F("icsa2.json")))
+    expect_fail("duplicate JSON keys are refused", publish("IT", F("va-dupkey.json")))
+    expect_fail("a date in the future is refused", publish("IT", F("va-future.json")))
+    expect_fail("a revision that doesn't raise the version is refused", publish("IT", F("va-v3-samever.json")))
+    expect_fail("a revision that rewrites earlier history is refused", publish("IT", F("va-v3-rewrite.json")))
+    expect_fail("a revision that changes initial_release_date (another year folder) is refused",
+                publish("IT", F("va-v3-newyear.json")))
+    expect_fail("the same id in a second feed is refused", publish("IT", F("icsa.json")))
+    os.rename("keys", "keys-off")
+    expect_fail("publishing without a committed public key is refused", publish("auto", F("icsa3.json")))
+    os.rename("keys-off", "keys")
+    check("... before anything is written", not glob.glob("csaf_files/OT/white/2000/icsa-00-000-03.json*"))
+
+    print("Pre-merge checks: check_advisories.py")
+    inc = "incoming/IT"
+    os.makedirs(inc, exist_ok=True)
+    shutil.copy(F("clean.json"), f"{inc}/clean.json")
+    expect_ok("a clean advisory passes every check", checks(f"{inc}/clean.json"))
+    shutil.copy(F("nocve.json"), f"{inc}/nocve.json")
+    out = expect_fail("an unconfirmed finding fails (informative 6.3.3, no CVE)", checks(f"{inc}/nocve.json"))
+    check("... and the output suggests a waiver file", "waivers/va-00-000-21.json" in out
+          and "informativeTest_6_3_3" in out, out)
+    expect_ok("--soft (ingest) only warns about findings", checks("--soft", f"{inc}/nocve.json"))
+    finding = {"test": "informativeTest_6_3_3", "path": "/vulnerabilities/0"}
+    os.makedirs("waivers", exist_ok=True)
+    save(waiver_for(f"{inc}/nocve.json", [{**finding, "reason": "TODO"}]), "waivers/va-00-000-21.json")
+    expect_fail("a confirmation with a TODO reason fails", checks(f"{inc}/nocve.json"))
+    save(waiver_for(f"{inc}/nocve.json", [{**finding, "reason": "No CVE assigned yet"}]), "waivers/va-00-000-21.json")
+    out = expect_ok("a finding confirmed with a reason passes", checks(f"{inc}/nocve.json"))
+    check("... and the confirmation is shown", "confirmed: informativeTest_6_3_3" in out, out)
+    save(waiver_for(f"{inc}/nocve.json", [{"test": "informativeTest_6_3_3", "path": "*",
+                                           "reason": "No CVE assigned yet"}]), "waivers/va-00-000-21.json")
+    expect_ok("path '*' confirms every finding of that test", checks(f"{inc}/nocve.json"))
+    w = load("waivers/va-00-000-21.json")
+    w["sha512"] = "0" * 128
+    save(w, "waivers/va-00-000-21.json")
+    expect_fail("a confirmation for a different version of the file no longer applies", checks(f"{inc}/nocve.json"))
+    shutil.copy(F("bad-pid.json"), f"{inc}/bad-pid.json")
+    save(waiver_for(f"{inc}/bad-pid.json", [{"test": "mandatoryTest_6_1_1", "path": "*", "reason": "please"}]),
+         "waivers/va-00-000-01.json")
+    expect_fail("a mandatory test failure can't be confirmed away", checks(f"{inc}/bad-pid.json"))
+    expect_fail("... not even with --soft", checks("--soft", f"{inc}/bad-pid.json"))
+    shutil.rmtree("waivers")
+    save({"allowed_tlp": ["WHITE"], "allowed_publisher_namespaces": []}, os.path.join(work, "open-policy.json"))
+    out = expect_fail("an empty publisher allow-list is a finding",
+                      checks(f"{inc}/clean.json"), {"CSAF_POLICY": os.path.join(work, "open-policy.json")})
+    check("... named policy_publisher", "policy_publisher" in out, out)
+    for name, fixture, msg in (
+        ("TLP:AMBER fails before merge", "va-amber.json", "TLP 'AMBER' is not allowed"),
+        ("draft fails before merge", "va-draft.json", "draft"),
+        ("a malformed VA id fails before merge", "va-badid.json", "must be 'VA-'"),
+        ("duplicate JSON keys fail before merge", "va-dupkey.json", "duplicate JSON key"),
+        ("a future date fails before merge", "va-future.json", "in the future"),
+        ("a not-newer revision of a published advisory fails before merge", "va-same-date.json", "not later"),
+        ("a revision that rewrites history fails before merge", "va-v3-rewrite.json", "revision_history"),
+        ("a revision moving to another year folder fails before merge", "va-v3-newyear.json", "also published at"),
+    ):
+        shutil.copy(F(fixture), f"{inc}/x.json")
+        out = expect_fail(name, checks(f"{inc}/x.json"))
+        check(f"... says why ({msg})", msg in out, out)
+    os.makedirs("incoming/misc", exist_ok=True)
+    shutil.copy(F("clean.json"), "incoming/misc/clean.json")
+    expect_fail("a file the pipeline would never process fails", checks("incoming/misc/clean.json"))
+    shutil.copy(F("unknown-auto.json"), "incoming/x.json")
+    out = expect_fail("an id the feed can't be told from, in incoming/ (auto), fails", checks("incoming/x.json"))
+    check("... says why", "can't tell the feed" in out, out)
+    shutil.rmtree("incoming")
     expect_ok("published file still validates", validate(adv))
 
     print("Feeds: rebuilt from csaf_files/ by build_feeds.py")
@@ -310,6 +403,30 @@ def test_scripts(work, F, raw_base):
     expect_ok("WRITE_CHANGELOG=false", feeds(), {"RAW_BASE": raw_base, "WRITE_CHANGELOG": "false"})
     check("... removes CHANGELOG.md", not os.path.exists(f"{d}/CHANGELOG.md"))
     expect_ok("build_feeds --check passes on a good tree", feeds("--check"), {"RAW_BASE": ""})
+
+    ot_adv = "csaf_files/OT/white/2000/icsa-00-000-01.json"
+    good_asc = read(ot_adv + ".asc")
+    shutil.copy("csaf_files/OT/white/2000/icsa-00-000-02.json.asc", ot_adv + ".asc")
+    out = expect_fail("--check catches a signature that doesn't verify (an .asc that merely exists)", feeds("--check"))
+    check("... says so", "does not verify" in out, out)
+    with open(ot_adv + ".asc", "w") as f:
+        f.write(good_asc)
+    os.rename("keys", "keys-off")
+    out = expect_fail("--check fails when no public key is committed", feeds("--check"))
+    check("... and says how to add it", "no public signing key" in out, out)
+    os.rename("keys-off", "keys")
+    expect_ok("TLP:AMBER published while AMBER was allowed", publish("IT", F("va-amber.json")),
+              {"ALLOWED_TLP": "WHITE AMBER"})
+    out = expect_fail("--check refuses a TLP folder the policy doesn't allow", feeds("--check"))
+    check("... names it", "'amber' is not allowed" in out, out)
+    shutil.rmtree("csaf_files/IT/amber")
+    os.makedirs("csaf_files/VA/white/2000")
+    for x in ("", ".asc", ".sha512"):
+        shutil.copy(ot_adv + x, "csaf_files/VA/white/2000/icsa-00-000-01.json" + x)
+    out = expect_fail("--check refuses the same id published twice", feeds("--check"))
+    check("... names both copies", "published twice" in out, out)
+    shutil.rmtree("csaf_files/VA")
+    expect_ok("tree is good again", feeds("--check"))
 
     with open(adv, "a") as f:
         f.write(" ")
@@ -350,6 +467,7 @@ def test_ingest(work, F, raw_base):
         os.makedirs(os.path.dirname(os.path.join(seed, p)), exist_ok=True)
         open(os.path.join(seed, p), "w").close()
     shutil.copy(os.path.join(REPO, ".gitignore"), seed)
+    add_policy_and_key(seed)
     # Two organisations' submissions sit committed in incoming/ (they stay on
     # develop until their PR merges), plus a stray file in a non-feed folder.
     shutil.copy(F("icsa.json"), os.path.join(seed, "incoming/OT/icsa.json"))
@@ -495,6 +613,21 @@ def test_ingest(work, F, raw_base):
     git("commit", "-qm", "invalid advisory", cwd=ci)
     rc, out = step("check-pr", BASE_REF="origin/develop")
     check("a PR with an invalid advisory fails", rc != 0, out)
+    git("reset", "-q", "--hard", "HEAD~1", cwd=ci)
+    save(load(F("nocve.json")), "incoming/IT/nocve.json")
+    rc, out = run([sys.executable, "scripts/publish_csaf.py", "IT", "incoming/IT/nocve.json"])
+    os.remove("incoming/IT/nocve.json")
+    git("add", "-A", "csaf_files", cwd=ci)
+    git("commit", "-qm", "bot PR with a finding", cwd=ci)
+    rc, out = step("check-pr", BASE_REF="origin/develop")
+    check("a PR whose advisory has an unconfirmed finding fails", rc != 0 and "informativeTest_6_3_3" in out, out)
+    adv21 = "csaf_files/IT/white/2026/va-00-000-21.json"
+    save(waiver_for(adv21, [{"test": "informativeTest_6_3_3", "path": "/vulnerabilities/0",
+                             "reason": "CVE not assigned yet"}]), "waivers/va-00-000-21.json")
+    git("add", "-A", "waivers", cwd=ci)
+    git("commit", "-qm", "maintainer confirms the finding", cwd=ci)
+    rc, out = step("check-pr", BASE_REF="origin/develop")
+    check("... and passes once a maintainer commits the confirmation", rc == 0 and "confirmed:" in out, out)
 
     print("Ingest (pr mode): re-runs and revisions while PRs are open")
     fresh_checkout(ci)                       # next run: develop still has incoming/OT/icsa.json
@@ -610,8 +743,15 @@ def main():
         subprocess.run(["gpg", "--batch", "--quiet", "--passphrase", "", "--quick-gen-key",
                         "CSAF test <test@example.invalid>", "rsa2048", "sign", "never"],
                        stderr=subprocess.DEVNULL, check=True)
-        for k in ("CSAF_ROOT", "RAW_BASE", "CSAF_MANIFEST", "WRITE_CHANGELOG", "PUBLISH_MODE", "GITHUB_OUTPUT"):
+        for k in ("CSAF_ROOT", "RAW_BASE", "CSAF_MANIFEST", "WRITE_CHANGELOG", "PUBLISH_MODE", "GITHUB_OUTPUT",
+                  "CSAF_POLICY", "ALLOWED_TLP", "CSAF_KEYS_DIR", "CSAF_WAIVERS", "GITHUB_STEP_SUMMARY"):
             os.environ.pop(k, None)
+        # Offline and deterministic: skip the URL-resolution tests, and the
+        # spell check when hunspell isn't installed on this machine.
+        skip = ["informativeTest_6_3_6", "informativeTest_6_3_7"]
+        if shutil.which("hunspell") is None:
+            skip.append("informativeTest_6_3_8")
+        os.environ["CSAF_SKIP_TESTS"] = " ".join(skip)
         raw_base = "https://example.invalid/csaf_files"
 
         # Synthetic fixtures. initial_release_date year 2000 -> <feed>/white/2000/.
@@ -621,7 +761,7 @@ def main():
         t0 = "2000-01-02T00:00:00.000Z"
         va = advisory("VA-00-000-01", ts=t0)
         va["document"]["tracking"]["current_release_date"] = "2026-01-02T00:00:00.000Z"
-        va["document"]["tracking"]["revision_history"][0]["date"] = "2026-01-02T00:00:00.000Z"
+        # revision 1 dated at initial release (optional test 6.2.5)
         save(va, F("va.json"))
         save(revise(va, "2026-01-03T00:00:00.000Z", "2"), F("va-v2.json"))
         same = copy.deepcopy(va)
@@ -629,13 +769,13 @@ def main():
         save(same, F("va-same-date.json"))
         icsa = advisory("ICSA-00-000-01", ts=t0)
         icsa["document"]["tracking"]["current_release_date"] = "2026-01-04T23:00:00.000Z"
-        icsa["document"]["tracking"]["revision_history"][0]["date"] = "2026-01-04T23:00:00.000Z"
+
         save(icsa, F("icsa.json"))
         # Sorts AFTER icsa as text but is EARLIER in real time:
         # 2026-01-05T00:00+05:00 == 2026-01-04T19:00Z, before icsa's 2026-01-04T23:00Z.
         icsa2 = advisory("ICSA-00-000-02", ts=t0)
         icsa2["document"]["tracking"]["current_release_date"] = "2026-01-05T00:00:00+05:00"
-        icsa2["document"]["tracking"]["revision_history"][0]["date"] = "2026-01-05T00:00:00+05:00"
+
         save(icsa2, F("icsa2.json"))
         bad = copy.deepcopy(va)
         bad["document"].pop("title")
@@ -656,6 +796,31 @@ def main():
         save(d, F("va-amber.json"))
         with open(F("garbage.json"), "w") as f:
             f.write("not json")
+        with open(F("va-dupkey.json"), "w") as f:     # two "title" keys
+            f.write(read(F("va.json")).replace('"title": "Synthetic test advisory"',
+                                               '"title": "Synthetic test advisory", "title": "Other"', 1))
+        d = copy.deepcopy(va)
+        d["document"]["tracking"]["id"] = "VA-00-000-07"
+        d["document"]["tracking"]["current_release_date"] = "2999-01-01T00:00:00.000Z"
+        d["document"]["tracking"]["revision_history"][0]["date"] = "2999-01-01T00:00:00.000Z"
+        save(d, F("va-future.json"))
+        v2 = revise(va, "2026-01-03T00:00:00.000Z", "2")
+        d = revise(v2, "2026-01-05T00:00:00.000Z", "2")          # later date, same version
+        d["document"]["tracking"]["revision_history"].pop()
+        d["document"]["tracking"]["revision_history"][-1]["summary"] = "x"
+        d["document"]["tracking"]["revision_history"][-1]["date"] = "2026-01-05T00:00:00.000Z"
+        save(d, F("va-v3-samever.json"))
+        d = revise(v2, "2026-01-05T00:00:00.000Z", "3")
+        d["document"]["tracking"]["revision_history"].pop(0)     # drops revision 1
+        save(d, F("va-v3-rewrite.json"))
+        d = revise(v2, "2026-01-05T00:00:00.000Z", "3")
+        d["document"]["tracking"]["initial_release_date"] = "2001-01-02T00:00:00.000Z"
+        save(d, F("va-v3-newyear.json"))
+        save(advisory("ICSA-00-000-03", ts="2000-01-06T00:00:00.000Z"), F("icsa3.json"))
+        save(advisory("VA-00-000-20", ts="2026-01-02T00:00:00.000Z"), F("clean.json"))
+        d = advisory("VA-00-000-21", ts="2026-01-02T00:00:00.000Z")
+        d["vulnerabilities"][0].pop("cve")
+        save(d, F("nocve.json"))
 
         test_scripts(work, F, raw_base)
         test_ingest(work, F, raw_base)

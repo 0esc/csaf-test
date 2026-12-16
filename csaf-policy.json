@@ -1,0 +1,6 @@
+{
+  "allowed_tlp": ["WHITE"],
+  "allowed_publisher_namespaces": [],
+  "max_future_minutes": 10,
+  "keys_dir": "keys"
+}

@@ -81,7 +81,13 @@ jobs:
         if: steps.files.outputs.count != '0'
         run: npm ci --no-audit --no-fund
 
-      # Schema + every CSAF 2.0 mandatory test (6.1.x), in-process.
+      - name: Install hunspell (spell check)
+        if: steps.files.outputs.count != '0'
+        run: sudo apt-get update -q && sudo apt-get install -y -q hunspell hunspell-en-us
+
+      # Every pre-merge check (scripts/check_advisories.py). Errors stop here;
+      # findings (optional/informative tests) are warnings at this point and
+      # must be fixed or confirmed in waivers/ before check-pr lets the PR merge.
       - name: Validate
         if: steps.files.outputs.count != '0'
         run: python3 scripts/ingest.py validate
@@ -111,7 +117,7 @@ jobs:
     env:
       PUBLISH_MODE: ${{ vars.CSAF_PUBLISH_MODE || 'pr' }}   # "pr" or "push"
     steps:
-      # Optional GitHub App token (see CSAF-AUTOMATION.md). Needed for PR checks to
+      # Optional GitHub App token (see README section 3). Needed for PR checks to
       # run on the bot's PRs, and for push mode on a protected develop branch.
       - name: GitHub App token
         id: app

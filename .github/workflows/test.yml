@@ -3,10 +3,14 @@
 # test:      runs the local test suite (scripts/test_publish.py) whenever the
 #            publishing scripts or workflows change. Uses a throwaway GPG key
 #            and a temp copy of the repo: no secrets, nothing published.
-# check-pr:  on every pull request that touches incoming/ or csaf_files/,
-#            validates the advisories it adds or changes, checks every
-#            advisory's placement and .sha512, and rejects edits to the
-#            generated feed files. Make this a required check on develop.
+# check-pr:  on every pull request that touches advisories or the rules,
+#            runs every check on the advisories it adds or changes
+#            (scripts/check_advisories.py: schema, mandatory, optional and
+#            informative tests, publishing and revision rules, with
+#            findings fixed or confirmed in waivers/), checks the whole tree
+#            (placement, .sha512, signatures against keys/, TLP, duplicate
+#            ids) and rejects edits to the generated feed files.
+#            Make this a required check on develop.
 
 name: Test CSAF tooling
 
@@ -16,9 +20,12 @@ on:
       - "scripts/**"
       - "incoming/**"
       - "csaf_files/**"
+      - "waivers/**"
+      - "keys/**"
+      - "csaf-policy.json"
       - "package.json"
       - "package-lock.json"
-      - ".github/workflows/**"
+      - ".github/**"
   push:
     branches: [develop]
     paths:
@@ -64,6 +71,11 @@ jobs:
 
       - name: Install validator (pinned in package-lock.json)
         run: npm ci --no-audit --no-fund
+
+      # Spell check (informative test 6.3.8). Add dictionaries for other
+      # document languages here (e.g. hunspell-de-de).
+      - name: Install hunspell
+        run: sudo apt-get update -q && sudo apt-get install -y -q hunspell hunspell-en-us
 
       - name: Check advisories in this PR
         env:
