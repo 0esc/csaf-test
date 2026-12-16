@@ -28,6 +28,13 @@ Usage:   python3 scripts/build_feeds.py           check, then write
 Environment:
   CSAF_ROOT        default csaf_files
   RAW_BASE         public URL of CSAF_ROOT used in ROLIE links (required to write)
+  METADATA_BASE    public URL of the repo root, for provider-metadata.json links
+                   (default: RAW_BASE without the trailing /csaf_files)
+  CSAF_METADATA    where provider-metadata.json is written
+                   (default: .well-known/csaf/provider-metadata.json; only written
+                   when csaf-policy.json has a provider_metadata section)
+  FAIL_KEY_DAYS    fail when a key in keys/ expires within this many days
+                   (otherwise expiring keys are a warning, key_expiry_warn_days)
   WRITE_CHANGELOG  "false" to skip CHANGELOG.md (default true)
 
 Prints the paths it changed. Exit 0 = OK, 1 = a check failed.
@@ -43,6 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from csaf_rules import FEEDS, KeyRing, file_name, load_policy, parse_time, sha512_line  # noqa: E402
 
 CSAF_ROOT = os.environ.get("CSAF_ROOT", "csaf_files")
+METADATA = os.environ.get("CSAF_METADATA", ".well-known/csaf/provider-metadata.json")
 EPOCH = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
 SCHEMA = "https://docs.oasis-open.org/csaf/csaf/v2.0/csaf_json_schema.json"
 
@@ -52,7 +60,9 @@ def generated_names(feed, tlp):
 
 
 def is_generated(path):
-    """True for the bot-owned files under csaf_files/<FEED>/<tlp>/."""
+    """True for the bot-owned files: csaf_files/<FEED>/<tlp>/ indexes and provider-metadata.json."""
+    if os.path.normpath(path) == os.path.normpath(METADATA):
+        return True
     parts = os.path.normpath(path).split(os.sep)
     if len(parts) != 4 or parts[0] != os.path.normpath(CSAF_ROOT) or parts[1] not in FEEDS:
         return False
@@ -162,6 +172,53 @@ def render_changelog(advs, feed, tlp):
     return "\n".join(header + [r[3] for r in rows]) + "\n"
 
 
+def render_provider_metadata(plans, raw_base, policy, keys):
+    """CSAF 2.0 provider-metadata.json (§7.1.7): who publishes, where the ROLIE
+    feeds are, and which public keys sign. Consumers and aggregators start here.
+    Deterministic: last_updated is the newest advisory date, so a rebuild with
+    nothing new changes nothing."""
+    pm = policy["provider_metadata"]
+    repo_base = os.environ.get("METADATA_BASE", "").rstrip("/") or raw_base.rsplit("/" + CSAF_ROOT, 1)[0]
+    feeds, newest = [], EPOCH
+    for feed, tlp, tlp_dir, advs in plans:
+        if not advs:
+            continue
+        newest = max(newest, max(parse_time(a["current"]) for a in advs))
+        feeds.append({"summary": f"{feed} advisories (TLP:{tlp.upper()})", "tlp_label": tlp.upper(),
+                      "url": f"{raw_base}/{feed}/{tlp}/{generated_names(feed, tlp)[2]}"})
+    doc = {
+        "canonical_url": f"{repo_base}/{METADATA}",
+        "last_updated": (newest if newest != EPOCH else datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc))
+                        .strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "list_on_CSAF_aggregators": bool(pm.get("list_on_CSAF_aggregators", False)),
+        "metadata_version": "2.0",
+        "mirror_on_CSAF_aggregators": bool(pm.get("mirror_on_CSAF_aggregators", False)),
+        "public_openpgp_keys": [{"fingerprint": k["fingerprint"], "url": f"{repo_base}/{k['file']}"}
+                                for k in keys.info],
+        "publisher": pm["publisher"],
+        "role": pm.get("role", "csaf_trusted_provider"),
+    }
+    if feeds:
+        doc["distributions"] = [{"rolie": {"feeds": feeds}}]
+    return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def metadata_errors(policy):
+    pm = policy.get("provider_metadata")
+    if not pm:
+        return []
+    pub = pm.get("publisher") or {}
+    errors = [f"csaf-policy.json: provider_metadata.publisher.{k} is missing"
+              for k in ("category", "name", "namespace") if not pub.get(k)]
+    if pm.get("role", "csaf_trusted_provider") not in ("csaf_publisher", "csaf_provider", "csaf_trusted_provider"):
+        errors.append("csaf-policy.json: provider_metadata.role must be csaf_publisher, csaf_provider "
+                      "or csaf_trusted_provider")
+    if pub.get("category") not in (None, "coordinator", "discoverer", "other", "translator", "user", "vendor"):
+        errors.append("csaf-policy.json: provider_metadata.publisher.category must be one of coordinator, "
+                      "discoverer, other, translator, user, vendor")
+    return errors
+
+
 def write_if_changed(path, text, changed):
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
@@ -175,9 +232,16 @@ def write_if_changed(path, text, changed):
 
 
 def main(argv):
+    # --fail-key-days N: fail (not just warn) when a committed key expires
+    # within N days. The weekly scheduled run uses it so GitHub emails you.
+    fail_days = int(os.environ["FAIL_KEY_DAYS"]) if os.environ.get("FAIL_KEY_DAYS") else None
+    if "--fail-key-days" in argv:
+        i = argv.index("--fail-key-days")
+        fail_days = int(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
     check_only = argv == ["--check"]
     if argv and not check_only:
-        sys.exit(f"usage: {sys.argv[0]} [--check]")
+        sys.exit(f"usage: {sys.argv[0]} [--check] [--fail-key-days N]")
     raw_base = os.environ.get("RAW_BASE", "").rstrip("/")
     if not check_only and not raw_base:
         print("::error::RAW_BASE (public URL of csaf_files/) must be set", file=sys.stderr)
@@ -204,6 +268,12 @@ def main(argv):
             if a["id"] in seen:
                 errors.append(f"{a['id']} is published twice: {seen[a['id']]} and {where}")
             seen.setdefault(a["id"], where)
+    errors += metadata_errors(policy)
+    for days, msg in keys.expiry_problems(int(policy["key_expiry_warn_days"])):
+        if fail_days is not None and days <= fail_days:
+            errors.append(msg)
+        else:
+            print(f"::warning::{msg}", file=sys.stderr)
     for e in errors:
         print(f"::error::{e}", file=sys.stderr)
     if errors:
@@ -231,6 +301,9 @@ def main(argv):
         elif os.path.exists(paths["CHANGELOG.md"]):
             os.remove(paths["CHANGELOG.md"])
             changed.append(paths["CHANGELOG.md"])
+    if policy.get("provider_metadata"):
+        os.makedirs(os.path.dirname(METADATA) or ".", exist_ok=True)
+        write_if_changed(METADATA, render_provider_metadata(plans, raw_base, policy, keys), changed)
     for p in changed:
         print(f"updated {p}")
     print(f"{n} advisories, {len(changed)} feed file(s) changed")

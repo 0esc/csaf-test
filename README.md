@@ -16,6 +16,7 @@ This guide covers:
 10. [Testing and troubleshooting](#10-testing-and-troubleshooting)
 11. [How it works](#11-how-it-works)
 12. [Checks before merge, and confirming findings](#12-checks-before-merge-and-confirming-findings)
+13. [Provider metadata (discovery)](#13-provider-metadata-discovery)
 
 ---
 
@@ -24,7 +25,7 @@ This guide covers:
 Do these in order. Each one has its own section below.
 
 - [ ] Generate a PGP signing key, publish the public key and commit it to `keys/` (Section 2)
-- [ ] Fill in `allowed_publisher_namespaces` in `csaf-policy.json` (Section 12)
+- [ ] Fill in `allowed_publisher_namespaces` and `provider_metadata.publisher` in `csaf-policy.json` (Sections 12, 13)
 - [ ] Create and install the GitHub App (Section 3)
 - [ ] Create the `csaf-publishing` environment and add its secrets (Section 4)
 - [ ] Add the repository secrets and variables (Section 4)
@@ -92,10 +93,7 @@ gpg --armor --export <FINGERPRINT> > csaf-signing-public.asc
 
 **Commit it to `keys/`** (e.g. `keys/csaf-signing-public.asc`). Every signature is checked against the keys there before merge, before each feed rebuild, and right after signing. Until a key is there, those checks fail and say so. Only the public key goes in the repo.
 
-Also publish it where consumers will look for it:
-
-- In your `provider-metadata.json`, under `public_openpgp_keys`, with its URL and fingerprint.
-- Optionally on `keys.openpgp.org` and on your website.
+Consumers find it through `.well-known/csaf/provider-metadata.json` (Section 13), which the feed rebuild generates from `keys/`: every key's fingerprint and URL under `public_openpgp_keys`. Optionally publish it on `keys.openpgp.org` and your website too.
 
 Consumers check the `.asc` files with:
 
@@ -110,10 +108,13 @@ gpg --verify va-26-314-90.json.asc va-26-314-90.json
   ```bash
   gpg --output csaf-revoke.asc --gen-revoke <FINGERPRINT>
   ```
-- **Before it expires**, extend and re-export the public key (re-exporting both is safest):
+- **Before it expires**, extend it, then re-export both halves: update `CSAF_GPG_PRIVATE_KEY` and replace the file in `keys/` (through a PR):
   ```bash
   gpg --quick-set-expire <FINGERPRINT> 2y
+  gpg --armor --export <FINGERPRINT> > keys/csaf-signing-public.asc
+  gpg --armor --export-secret-keys <FINGERPRINT>   # paste into the secret
   ```
+  The checks warn on every run once a key in `keys/` is within `key_expiry_warn_days` (90) of expiring, and the weekly scheduled run of `csaf-feeds.yml` **fails** within 30 days, so GitHub emails you.
 - **If it leaks**: publish the revocation certificate, generate a new key, replace both secrets, publish the new public key. Already-signed advisories keep the old signature; bump the revision to re-sign them.
 
 ---
@@ -330,7 +331,7 @@ Hard-coded values to edit if you fork this or deploy it elsewhere:
 | Where | Value | Change it if… |
 |---|---|---|
 | `.github/workflows/csaf-ingest.yml`, `csaf-feeds.yml` → `env.BASE_BRANCH` | `develop` | Your publishing branch has a different name. Also update the `branches: [develop]` triggers in all three workflows. |
-| `csaf-policy.json` | `allowed_tlp`, `allowed_publisher_namespaces`, `max_future_minutes` | Always check, per deployment. |
+| `csaf-policy.json` | `allowed_tlp`, `allowed_publisher_namespaces`, `max_future_minutes`, `key_expiry_warn_days`, `provider_metadata` (publisher, role, aggregator flags) | Always check, per deployment. |
 | `keys/` | your public signing key | Always, per deployment. |
 | `.github/CODEOWNERS` | `@0esc` | The maintainers are someone else. |
 | `scripts/csaf_rules.py` → `route()` | `ICSA-`/`ICSMA-` → OT, `VA-` → IT | Your id prefixes differ. |
@@ -381,6 +382,7 @@ RAW_BASE=https://example.invalid/csaf_files python3 scripts/build_feeds.py
 | `signature (.asc) does not verify` | The `.asc` wasn't made by a key in `keys/`, or the file changed after signing. Re-submit through the pipeline; if you rotated keys, add the new public key. |
 | `... (fix it, or confirm it in waivers/...)` | A finding. Fix the advisory, or have a maintainer confirm it (Section 12). |
 | `confirms a different version of this advisory` | The advisory changed since it was confirmed. Confirm its findings again. |
+| `signing key … expires on …` / weekly `Rebuild CSAF feeds` run failed | Extend the key (Section 2.5). |
 | PR edits `index.txt` / `changes.csv` and fails | Those are generated. Drop them from the PR. |
 
 See [Section 11](#11-how-it-works) for how concurrency, re-runs and revisions work under the hood.
@@ -400,7 +402,8 @@ csaf-ingest.yml ─ prepare (no secrets) ─ fetch → collect → validate
 csaf/<advisory> branch ── PR to develop ── check-pr (required check) ── review ── merge
         │
         ▼
-csaf-feeds.yml ─ rebuild index.txt, changes.csv, ROLIE feed, CHANGELOG.md from develop → push
+csaf-feeds.yml ─ rebuild index.txt, changes.csv, ROLIE feed, CHANGELOG.md,
+                 provider-metadata.json from develop → push   (+ weekly key-expiry check)
 ```
 
 ### 11.1 Several submissions at once
@@ -465,4 +468,22 @@ These fail `check-pr` until each one is fixed in the advisory or confirmed by a 
 To confirm one, commit `waivers/<advisory file name>.json` to the PR branch with a reason for each finding. The failing run prints the file ready to paste. See [`waivers/README.md`](waivers/README.md). The confirmation is tied to the advisory's sha512, so any change to the advisory needs a new confirmation. With "Require review from Code Owners" on, a maintainer has to approve the waiver file.
 
 > Coordinator files often don't sort their JSON keys (optional test 6.2.13). One entry with `"path": "*"` confirms all of those findings at once.
+
+---
+
+## 13. Provider metadata (discovery)
+
+CSAF consumers and aggregators start from a provider's `provider-metadata.json` (CSAF 2.0 §7.1.7): who publishes, where the ROLIE feeds are, and which keys sign. cisagov/CSAF links to theirs on cisa.gov. Here it's generated into the repo at **`.well-known/csaf/provider-metadata.json`** by the same feed rebuild, so it never drifts:
+
+| Field | Comes from |
+|---|---|
+| `publisher` (name, namespace, category), `role`, `list_on_CSAF_aggregators`, `mirror_on_CSAF_aggregators` | `provider_metadata` in `csaf-policy.json` |
+| `distributions[].rolie.feeds[]` (URL + TLP of each ROLIE feed) | the feeds that currently have advisories |
+| `public_openpgp_keys[]` (fingerprint + URL) | the keys in `keys/` |
+| `canonical_url` | where the file is published (`METADATA_BASE`, default this repo's raw URL) |
+| `last_updated` | the newest advisory date (so a rebuild with nothing new changes nothing) |
+
+It's rebuilt when advisories, `keys/` or `csaf-policy.json` change. Its format was checked against the official CSAF 2.0 provider schema when this was added (the pipeline doesn't re-run that schema check). Like the feed indexes, PRs may not edit it by hand (`check-pr` refuses).
+
+> **Demo hosting:** served from raw.githubusercontent, it isn't at a domain's own `/.well-known/csaf/`, so automatic discovery by domain won't find it. Give consumers its URL directly. In production, copy it (and the feeds) to your own domain and set `METADATA_BASE` / `CSAF_PUBLIC_BASE_URL` accordingly.
 

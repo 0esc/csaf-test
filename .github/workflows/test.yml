@@ -20,6 +20,7 @@ on:
       - "scripts/**"
       - "incoming/**"
       - "csaf_files/**"
+      - ".well-known/**"
       - "waivers/**"
       - "keys/**"
       - "csaf-policy.json"

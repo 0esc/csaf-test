@@ -28,7 +28,8 @@ Usage:  python3 scripts/ingest.py <command>
               if someone else pushed first), then dispatch csaf-feeds.yml.
             Only the files publish actually processed are removed from
             incoming/; anything else there is left alone.
-  feeds     Rebuild index.txt / changes.csv / ROLIE / CHANGELOG.md with
+  feeds     Rebuild index.txt / changes.csv / ROLIE / CHANGELOG.md (and
+            .well-known/csaf/provider-metadata.json) with
             build_feeds.py and push the result to BASE_BRANCH, rebuilding
             and retrying if BASE_BRANCH moved meanwhile. Env: RAW_BASE,
             WRITE_CHANGELOG, BASE_BRANCH.
@@ -389,6 +390,8 @@ def build(check_only=False):
 
 def stage_feeds():
     git("add", "-A", "--", build_feeds.CSAF_ROOT)
+    if os.path.exists(build_feeds.METADATA):
+        git("add", "-A", "--", build_feeds.METADATA)
     return git("diff", "--cached", "--quiet", check=False) != 0
 
 

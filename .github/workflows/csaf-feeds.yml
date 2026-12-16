@@ -3,6 +3,11 @@
 # Rebuilds the shared feed files from the advisories on develop:
 #   csaf_files/<FEED>/<tlp>/index.txt, changes.csv,
 #   cisa-csaf-<feed>-feed-tlp-<tlp>.json (ROLIE) and CHANGELOG.md
+# and .well-known/csaf/provider-metadata.json (publisher, ROLIE feed URLs and
+# public signing keys, so CSAF consumers and aggregators can find them).
+#
+# Weekly, it also runs on a schedule: that run fails if a signing key in
+# keys/ expires within 30 days, so GitHub emails you in time to extend it.
 #
 # This is the ONLY writer of those files. Advisory PRs carry just their own
 # .json/.asc/.sha512, so they never conflict with each other; whenever one is
@@ -15,7 +20,12 @@ name: Rebuild CSAF feeds
 on:
   push:
     branches: [develop]
-    paths: ["csaf_files/*/*/[0-9][0-9][0-9][0-9]/**"]   # advisory files only
+    paths:
+      - "csaf_files/*/*/[0-9][0-9][0-9][0-9]/**"   # advisory files
+      - "keys/**"                                   # key list in provider-metadata.json
+      - "csaf-policy.json"                          # publisher in provider-metadata.json
+  schedule:
+    - cron: "17 13 * * 1"   # Mondays 13:17 UTC: key expiry check (+ rebuild if anything is stale)
   workflow_dispatch:   # also dispatched by ingest.py in push mode
 
 # One rebuild at a time. If several merges land together, GitHub may cancel a
@@ -49,10 +59,12 @@ jobs:
           ref: ${{ env.BASE_BRANCH }}
           token: ${{ steps.app.outputs.token || github.token }}
 
-      - name: Rebuild index.txt, changes.csv, ROLIE feeds, CHANGELOG.md and push
+      - name: Rebuild index.txt, changes.csv, ROLIE feeds, CHANGELOG.md, provider-metadata.json and push
         env:
           # Public URL of csaf_files/ used in ROLIE feed links. Defaults to this repo's raw files;
           # set the CSAF_PUBLIC_BASE_URL variable to point the feeds at another host instead.
           RAW_BASE: ${{ vars.CSAF_PUBLIC_BASE_URL || format('https://raw.githubusercontent.com/{0}/{1}/csaf_files', github.repository, env.BASE_BRANCH) }}
           WRITE_CHANGELOG: ${{ vars.CSAF_WRITE_CHANGELOG || 'true' }}
+          # On the weekly run, a key expiring within 30 days fails the job.
+          FAIL_KEY_DAYS: ${{ github.event_name == 'schedule' && '30' || '' }}
         run: python3 scripts/ingest.py feeds
