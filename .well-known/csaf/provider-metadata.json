@@ -1,0 +1,32 @@
+{
+  "canonical_url": "https://raw.githubusercontent.com/0esc/csaf-test/develop/.well-known/csaf/provider-metadata.json",
+  "distributions": [
+    {
+      "rolie": {
+        "feeds": [
+          {
+            "summary": "IT advisories (TLP:WHITE)",
+            "tlp_label": "WHITE",
+            "url": "https://raw.githubusercontent.com/0esc/csaf-test/develop/csaf_files/IT/white/cisa-csaf-it-feed-tlp-white.json"
+          }
+        ]
+      }
+    }
+  ],
+  "last_updated": "2026-11-10T16:30:00Z",
+  "list_on_CSAF_aggregators": false,
+  "metadata_version": "2.0",
+  "mirror_on_CSAF_aggregators": false,
+  "public_openpgp_keys": [
+    {
+      "fingerprint": "4B5B3B1C78CDA3728E7CC864171526923BE83741",
+      "url": "https://raw.githubusercontent.com/0esc/csaf-test/develop/keys/csaf-signing-public.asc"
+    }
+  ],
+  "publisher": {
+    "category": "other",
+    "name": "0esc CSAF Publisher",
+    "namespace": "https://github.com/0esc"
+  },
+  "role": "csaf_trusted_provider"
+}
